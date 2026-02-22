@@ -1,0 +1,10 @@
+web3>=6.15.0
+eth-abi>=4.2.0
+eth-utils>=4.1.0
+httpx>=0.27.0
+rich>=13.7.0
+python-dotenv>=1.0.0
+supabase>=2.3.0
+streamlit>=1.32.0
+plotly>=5.20.0
+pandas>=2.0.0
