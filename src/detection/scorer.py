@@ -5,10 +5,10 @@ Computes a weighted score (0–100) for each wallet based on 6 behavioral factor
 Wallets scoring above SUSPICIOUS_SCORE_THRESHOLD are flagged as potential insiders.
 
 Score formula:
-  total = 0.25 × wallet_age
-        + 0.25 × concentration
-        + 0.20 × entry_timing
-        + 0.15 × position_size
+  total = 0.15 × wallet_age
+        + 0.35 × concentration
+        + 0.15 × entry_timing
+        + 0.20 × position_size
         + 0.10 × manipulability
         + 0.05 × velocity
 """
@@ -57,6 +57,62 @@ class InsiderScorer:
                 f"Weights: {self.weights}"
             )
 
+    def _infer_end_dates(self, trades: list[dict]) -> list[dict]:
+        """
+        Fill in missing end_date for trades so entry_timing_score can work.
+
+        Two passes:
+        1. condition_id is set, end_date is null  →  query DB for last trade in market
+        2. condition_id is also null              →  group by position token ID
+           (same token = same market; last trade in token group = proxy for end_date)
+
+        The proxy is: the last recorded trade in a market cluster happened very close
+        to resolution, so it's a reasonable stand-in for the actual market close time.
+        """
+        result = [dict(t) for t in trades]
+
+        # ── Pass 1: condition_id known, end_date missing ──────────────────────
+        missing_cids = list({
+            t["condition_id"]
+            for t in result
+            if t.get("condition_id") and not t.get("end_date")
+        })
+        if missing_cids:
+            inferred = self.db.get_market_last_trade_timestamps(missing_cids)
+            for trade in result:
+                cid = trade.get("condition_id")
+                if cid and not trade.get("end_date") and cid in inferred:
+                    trade["end_date"] = inferred[cid]
+
+        # ── Pass 2: condition_id also null — group by position token ID ───────
+        # When Gamma API has no data for a market (old/archived), condition_id
+        # stays null. We group by the ERC1155 token ID (non-USDC leg of each trade)
+        # and use the last trade timestamp per token as the inferred end_date.
+        def _position_token(t: dict) -> str:
+            """Return the non-USDC token ID for a trade."""
+            if t.get("is_buy"):
+                return t.get("taker_asset_id", "") or ""
+            return t.get("maker_asset_id", "") or ""
+
+        token_last_ts: dict[str, int] = {}
+        for t in result:
+            if not t.get("condition_id"):
+                tok = _position_token(t)
+                if tok and tok != "0":
+                    ts = int(t.get("block_timestamp") or 0)
+                    if ts > token_last_ts.get(tok, 0):
+                        token_last_ts[tok] = ts
+
+        if token_last_ts:
+            logger.debug("Inferring end_date by token ID for %d token(s)", len(token_last_ts))
+            for trade in result:
+                if not trade.get("end_date") and not trade.get("condition_id"):
+                    tok = _position_token(trade)
+                    if tok in token_last_ts:
+                        trade["end_date"] = token_last_ts[tok]
+
+        return result
+
     def score_wallet(self, wallet_address: str) -> Optional[dict]:
         """
         Compute the insider suspicion score for a single wallet.
@@ -78,6 +134,10 @@ class InsiderScorer:
             logger.debug("No trades found for wallet %s", wallet)
             return None
 
+        # For markets where Gamma API returned null endDate (resolved markets),
+        # infer end_date from the last trade timestamp in that market.
+        trades = self._infer_end_dates(trades)
+
         deposit = self.db.get_wallet_deposit(wallet)
 
         # ── Aggregate wallet-level metrics ──────────────────────────────────────
@@ -85,7 +145,7 @@ class InsiderScorer:
         last_trade_ts  = max(int(t["block_timestamp"]) for t in trades)
         deposit_ts     = int(deposit["first_deposit_timestamp"]) if deposit else None
 
-        # Count unique markets (ignore trades without condition_id)
+        # Count unique markets (for reporting — concentration scoring uses volume now)
         unique_markets = {
             t["condition_id"]
             for t in trades
@@ -101,7 +161,7 @@ class InsiderScorer:
 
         # ── Compute individual factor scores ────────────────────────────────────
         f_wallet_age    = wallet_age_score(deposit_ts, first_trade_ts)
-        f_concentration = concentration_score(num_unique_markets)
+        f_concentration = concentration_score(trades)   # volume-weighted now
         f_timing        = entry_timing_score(trades)
         f_size          = position_size_score(trades)
         f_manip         = manipulability_score(trades)

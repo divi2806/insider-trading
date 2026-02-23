@@ -38,6 +38,15 @@ DEPOSIT_SEARCH_WINDOW = 5_000_000   # ~3 months on Polygon
 # Use larger chunks for deposit scan (selective topic filter = smaller response)
 DEPOSIT_CHUNK_SIZE = 10_000
 
+# Polygon approximate genesis timestamp and avg block time (used to convert ts → block)
+_POLYGON_GENESIS_TS    = 1_587_499_657   # ~2020-04-22 UTC
+_POLYGON_AVG_BLOCK_SEC = 2               # ~2 seconds per block
+
+
+def _ts_to_approx_block(ts: int) -> int:
+    """Convert a Unix timestamp to an approximate Polygon block number."""
+    return max(0, int((ts - _POLYGON_GENESIS_TS) / _POLYGON_AVG_BLOCK_SEC))
+
 
 class DepositsIndexer:
 
@@ -53,8 +62,17 @@ class DepositsIndexer:
 
     def index_wallet(self, wallet: str) -> Optional[dict]:
         """
-        Find and store the first USDC.e deposit for `wallet`.
-        Returns the deposit dict if found/already stored, None otherwise.
+        Find and store the most relevant USDC.e deposit for `wallet`.
+
+        For insider detection the relevant deposit is the one CLOSEST TO and
+        BEFORE the wallet's first Polymarket trade — not the absolute first-ever
+        deposit (which may be years old for active wallets).
+
+        Strategy:
+          1. Alchemy getAssetTransfers: search descending from first-trade block
+             to find the last deposit before trading started.
+          2. Chunked eth_getLogs fallback.
+
         Idempotent — skips wallets that have already been indexed.
         """
         checksum_wallet = Web3.to_checksum_address(wallet)
@@ -64,11 +82,17 @@ class DepositsIndexer:
         if existing:
             return existing
 
+        # Get the first trade timestamp to anchor the deposit search window
+        first_trade_ts = self.db.get_wallet_first_trade_timestamp(checksum_wallet)
+        first_trade_block = (
+            _ts_to_approx_block(first_trade_ts) if first_trade_ts else None
+        )
+
         raw_transfer = None
 
         # Strategy 1: Alchemy getAssetTransfers (preferred)
         if self._is_alchemy:
-            raw_transfer = self._alchemy_get_first_transfer(checksum_wallet)
+            raw_transfer = self._alchemy_get_best_deposit(checksum_wallet, first_trade_block)
 
         # Strategy 2: chunked eth_getLogs fallback
         if raw_transfer is None:
@@ -105,27 +129,44 @@ class DepositsIndexer:
 
     # ─── Strategy 1: Alchemy getAssetTransfers ─────────────────────────────────
 
-    def _alchemy_get_first_transfer(self, wallet: str) -> Optional[dict]:
+    def _alchemy_get_best_deposit(self, wallet: str, first_trade_block: Optional[int]) -> Optional[dict]:
         """
-        Use Alchemy's alchemy_getAssetTransfers JSON-RPC method.
-        This avoids all block-range limits and is significantly faster.
+        Find the most relevant USDC.e deposit using Alchemy's getAssetTransfers.
 
-        Returns a transfer dict with keys: hash, blockNum (int), from, to, rawValue
+        Primary:  search descending from first_trade_block → most recent deposit
+                  BEFORE trading started. Catches bridge deposits made minutes
+                  before the first insider trade on an otherwise old wallet.
+        Fallback: search ascending from block 0 → absolute first-ever deposit,
+                  used when no deposit is found before the first trade (e.g. wallet
+                  was prefunded before its first Polymarket activity).
         """
+        to_block = hex(first_trade_block) if first_trade_block else "latest"
+
+        # Primary: most recent deposit at or before first trade
+        result = self._alchemy_query_transfers(wallet, from_block="0x0", to_block=to_block, order="desc")
+        if result:
+            return result
+
+        # Fallback: absolute earliest deposit (covers wallets that funded before we
+        # have any trade records, or whose first trade block is unknown)
+        return self._alchemy_query_transfers(wallet, from_block="0x0", to_block="latest", order="asc")
+
+    def _alchemy_query_transfers(self, wallet: str, from_block: str, to_block: str, order: str) -> Optional[dict]:
+        """Execute one alchemy_getAssetTransfers call and return the first result."""
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "alchemy_getAssetTransfers",
             "params": [{
-                "fromBlock": "0x0",
-                "toBlock":   "latest",
-                "toAddress": wallet,
+                "fromBlock":         from_block,
+                "toBlock":           to_block,
+                "toAddress":         wallet,
                 "contractAddresses": [self.USDC_ADDRESS],
-                "category":  ["erc20"],
-                "withMetadata": True,
-                "excludeZeroValue": True,
-                "maxCount": "0x1",      # We only need the FIRST transfer
-                "order": "asc",         # Ascending = earliest first
+                "category":          ["erc20"],
+                "withMetadata":      True,
+                "excludeZeroValue":  True,
+                "maxCount":          "0x1",
+                "order":             order,
             }],
         }
         try:
@@ -146,7 +187,6 @@ class DepositsIndexer:
             return None
 
         t = transfers[0]
-        # rawContract.value is the raw uint256 hex string
         raw_value = "0"
         rc = t.get("rawContract") or {}
         if rc.get("value"):
@@ -156,10 +196,10 @@ class DepositsIndexer:
                 raw_value = "0"
 
         return {
-            "tx_hash":    t.get("hash", ""),
-            "block_num":  int(t.get("blockNum", "0x0"), 16),
-            "raw_value":  raw_value,
-            "source":     "alchemy",
+            "tx_hash":   t.get("hash", ""),
+            "block_num": int(t.get("blockNum", "0x0"), 16),
+            "raw_value": raw_value,
+            "source":    "alchemy",
         }
 
     # ─── Strategy 2: Chunked eth_getLogs ───────────────────────────────────────

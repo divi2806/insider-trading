@@ -52,15 +52,14 @@ class TradesIndexer:
 
     # ─── Historical (Subgraph) ─────────────────────────────────────────────────
 
-    def index_historical(self) -> int:
+    def index_historical(self, wallets: list[str] = None) -> int:
         """
         Backfill historical trades via Polymarket subgraph (Goldsky).
 
-        Replaces the old eth_getLogs approach:
-          OLD: chunked eth_getLogs over millions of blocks → slow, 400 errors
-          NEW: GraphQL cursor pagination → fast, no RPC limits, crash-resumable
+        If `wallets` provided: fetches ALL trades for those specific addresses only.
+        Otherwise: fetches all trades since config.START_TIMESTAMP.
         """
-        return self._subgraph.index_historical()
+        return self._subgraph.index_historical(wallets=wallets)
 
     # ─── Live (Alchemy WebSocket) ──────────────────────────────────────────────
 

@@ -5,10 +5,10 @@ Each function is stateless: it takes wallet data and returns a float score 0–1
 Higher score = more suspicious.
 
 Factor weights (applied by scorer.py):
-  wallet_age:    0.25  — time between first deposit and first trade
-  concentration: 0.25  — how few unique markets the wallet trades
-  entry_timing:  0.20  — how close to market resolution trades are placed
-  position_size: 0.15  — trade size relative to market liquidity
+  concentration: 0.35  — how few unique markets the wallet trades (strongest signal)
+  position_size: 0.20  — total position per market vs liquidity (aggregate, catches DCA)
+  wallet_age:    0.15  — time between first deposit and first trade
+  entry_timing:  0.15  — how close to market resolution trades are placed
   manipulability:0.10  — susceptibility of traded markets to manipulation
   velocity:      0.05  — time from first deposit to first trade (similar to age)
 """
@@ -37,12 +37,14 @@ def wallet_age_score(
       ≥ 30 days             →  0
     """
     if first_deposit_ts is None or first_trade_ts is None:
-        return 0.0
+        # Deposit not found — wallet likely funded via bridge/DEX (not a direct USDC.e
+        # transfer). Unknown ≠ innocent; return a moderate suspicion score.
+        return 50.0
 
     delta = first_trade_ts - first_deposit_ts
     if delta < 0:
-        # Trade recorded before deposit (data anomaly or cross-chain flow)
-        return 0.0
+        # Trade recorded before deposit (data anomaly or cross-chain flow) — suspicious.
+        return 70.0
     if delta < 3_600:
         return 95.0
     if delta < 86_400:
@@ -56,29 +58,33 @@ def wallet_age_score(
 
 # ─── Factor 2: Trade Concentration Score (weight 0.25) ─────────────────────────
 
-def concentration_score(num_unique_markets: int) -> float:
+def concentration_score(trades: list[dict]) -> float:
     """
     Score based on how few distinct markets the wallet has ever traded.
-    Insiders typically bet on 1–3 highly specific markets.
+
+    Uses unique market count. For wallets with >50 markets (sophisticated active
+    traders), we return a neutral floor (50) rather than 0 — many markets does
+    not prove innocence, just that the insider is a heavy trader who hid their
+    bet among legitimate activity.
 
     Thresholds:
-      1 market  → 95
-      2 – 3     → 85
-      4 – 10    → 60
-      11 – 50   → 30
-      > 50      →  0
+      1 market        → 95
+      2 – 3           → 85
+      4 – 10          → 60
+      11 – 50         → 30
+      > 50            → 50  (neutral/unknown, not 0)
     """
-    if num_unique_markets <= 0:
+    if not trades:
         return 0.0
-    if num_unique_markets == 1:
-        return 95.0
-    if num_unique_markets <= 3:
-        return 85.0
-    if num_unique_markets <= 10:
-        return 60.0
-    if num_unique_markets <= 50:
-        return 30.0
-    return 0.0
+
+    unique_markets = {t.get("condition_id") for t in trades if t.get("condition_id")}
+    n = len(unique_markets) if unique_markets else 1
+
+    if n == 1:   return 95.0
+    if n <= 3:   return 85.0
+    if n <= 10:  return 60.0
+    if n <= 50:  return 30.0
+    return 50.0  # Active trader — neutral suspicion, not innocent
 
 
 # ─── Factor 3: Entry Timing Score (weight 0.20) ────────────────────────────────
@@ -128,34 +134,52 @@ def entry_timing_score(trades: list[dict]) -> float:
     return max_score
 
 
-# ─── Factor 4: Position Size Score (weight 0.15) ───────────────────────────────
+# ─── Factor 4: Position Size Score (weight 0.20) ───────────────────────────────
 
 def position_size_score(trades: list[dict]) -> float:
     """
-    Score based on the largest trade relative to the market's total liquidity.
-    Large positions in illiquid markets are a strong insider signal.
+    Score based on total position built in any single market relative to liquidity.
+
+    Aggregates all trades per market (handles insiders who DCA into a position
+    across many small trades rather than one large one).
 
     Each trade dict must contain:
       usdc_amount   : str — raw USDC.e amount (6 decimal places)
       liquidity_usd : float | None — total market liquidity in USD
 
-    Ratio = trade_size_usd / market_liquidity_usd
+    Ratio = total_position_usd / market_liquidity_usd
 
-    Thresholds:
+    Thresholds (ratio-based when liquidity available):
       > 10%  → 95
       5–10%  → 80
       1–5%   → 50
       < 1%   →  0
+
+    Absolute total-position fallback (resolved markets, liquidity withdrawn):
+      ≥ $50 K  → 95
+      ≥ $10 K  → 80
+      ≥ $1 K   → 60
+      ≥ $100   → 40
+      else     →  0
     """
-    max_score = 0.0
+    from collections import defaultdict
+
+    # Aggregate per-market: total USDC spent, best liquidity + num_traders seen
+    market_data: dict = defaultdict(lambda: {"total": 0.0, "liquidity": 0.0, "num_traders": 0})
 
     for trade in trades:
-        liquidity = trade.get("liquidity_usd") or 0
-        if liquidity <= 0:
+        # Derive a market key: condition_id preferred, else position token ID
+        market_key = trade.get("condition_id") or ""
+        if not market_key:
+            if trade.get("is_buy"):
+                market_key = trade.get("taker_asset_id", "") or ""
+            else:
+                market_key = trade.get("maker_asset_id", "") or ""
+        if not market_key or market_key == "0":
             continue
 
         try:
-            usdc_raw = int(trade.get("usdc_amount") or "0")
+            usdc_raw  = int(trade.get("usdc_amount") or "0")
             trade_usd = usdc_raw / config.USDC_SCALE
         except (ValueError, TypeError):
             continue
@@ -163,16 +187,40 @@ def position_size_score(trades: list[dict]) -> float:
         if trade_usd <= 0:
             continue
 
-        ratio = trade_usd / liquidity
+        market_data[market_key]["total"] += trade_usd
 
-        if ratio > 0.10:
-            score = 95.0
-        elif ratio > 0.05:
-            score = 80.0
-        elif ratio > 0.01:
-            score = 50.0
+        liquidity = float(trade.get("liquidity_usd") or 0)
+        if liquidity > market_data[market_key]["liquidity"]:
+            market_data[market_key]["liquidity"] = liquidity
+
+        num_traders = int(trade.get("num_traders") or 0)
+        if num_traders > market_data[market_key]["num_traders"]:
+            market_data[market_key]["num_traders"] = num_traders
+
+    max_score = 0.0
+
+    for mkey, data in market_data.items():
+        total_usd = data["total"]
+        liquidity = data["liquidity"]
+
+        if liquidity <= 0:
+            # Try num_traders proxy (resolved market)
+            nt = data["num_traders"]
+            liquidity = nt * 1_000 if nt > 0 else 0
+
+        if liquidity <= 0:
+            # Absolute total-position fallback
+            if total_usd >= 50_000:   score = 95.0
+            elif total_usd >= 10_000: score = 80.0
+            elif total_usd >= 1_000:  score = 60.0
+            elif total_usd >= 100:    score = 40.0
+            else:                     score = 0.0
         else:
-            score = 0.0
+            ratio = total_usd / liquidity
+            if ratio > 0.10:   score = 95.0
+            elif ratio > 0.05: score = 80.0
+            elif ratio > 0.01: score = 50.0
+            else:              score = 0.0
 
         max_score = max(max_score, score)
 
@@ -239,11 +287,12 @@ def velocity_score(
       ≥ 24 hours            →  0
     """
     if first_deposit_ts is None or first_trade_ts is None:
-        return 0.0
+        # Same rationale as wallet_age_score: unknown funding source = moderate suspicion.
+        return 40.0
 
     delta = first_trade_ts - first_deposit_ts
     if delta < 0:
-        return 0.0
+        return 40.0
     if delta < 3_600:
         return 80.0
     if delta < 14_400:

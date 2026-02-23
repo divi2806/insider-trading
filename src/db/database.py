@@ -137,6 +137,20 @@ class Database:
             return result.data[0]["block_number"]
         return None
 
+    def get_wallet_first_trade_timestamp(self, wallet: str) -> Optional[int]:
+        """Return the block_timestamp of the wallet's earliest trade, or None."""
+        result = (
+            self.client.table("trades")
+            .select("block_timestamp")
+            .eq("maker", wallet)
+            .order("block_timestamp", desc=False)
+            .limit(1)
+            .execute()
+        )
+        if result.data:
+            return result.data[0]["block_timestamp"]
+        return None
+
     def get_wallets_to_score(self) -> list[str]:
         """Return all distinct maker addresses in the trades table."""
         wallets = []
@@ -158,7 +172,8 @@ class Database:
 
     def get_wallet_trades(self, wallet: str) -> list[dict]:
         """
-        Fetch all trades where maker = wallet, joined with market metadata.
+        Fetch all trades where wallet is maker OR taker, joined with market metadata.
+        Including taker trades captures market orders (which insiders commonly use).
         Handles Supabase's PAGE_SIZE limit via pagination.
         """
         rows = []
@@ -172,14 +187,18 @@ class Database:
                     " fee, is_buy, usdc_amount, token_amount, condition_id, market_slug,"
                     " markets(liquidity_usd, num_traders, end_date)"
                 )
-                .eq("maker", wallet)
+                .or_(f"maker.eq.{wallet},taker.eq.{wallet}")
                 .order("block_timestamp", desc=False)
                 .range(offset, offset + PAGE_SIZE - 1)
                 .execute()
             )
             if not result.data:
                 break
+            seen_ids = set()
             for row in result.data:
+                if row["id"] in seen_ids:
+                    continue
+                seen_ids.add(row["id"])
                 # Flatten nested markets object into the trade row
                 market = row.pop("markets", None) or {}
                 row["liquidity_usd"] = market.get("liquidity_usd")
@@ -190,6 +209,25 @@ class Database:
                 break
             offset += PAGE_SIZE
         return rows
+
+    def get_market_last_trade_timestamps(self, condition_ids: list[str]) -> dict[str, int]:
+        """
+        For each condition_id, return the latest block_timestamp of any trade in that market.
+        Used to infer end_date for resolved markets where Gamma API returns null endDate.
+        """
+        result = {}
+        for cid in condition_ids:
+            res = (
+                self.client.table("trades")
+                .select("block_timestamp")
+                .eq("condition_id", cid)
+                .order("block_timestamp", desc=True)
+                .limit(1)
+                .execute()
+            )
+            if res.data:
+                result[cid] = res.data[0]["block_timestamp"]
+        return result
 
     def get_trades_without_market(self) -> list[dict]:
         """Return distinct asset IDs from trades where condition_id is NULL."""

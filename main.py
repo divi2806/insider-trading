@@ -141,10 +141,10 @@ def _print_wallet_detail(wallet: str, score: dict) -> None:
     console.print("  [bold]Factor Breakdown[/] (higher = more suspicious):")
 
     factors = [
-        ("Wallet Age     ", "wallet_age_score",     "0.25", "Time from deposit to first trade"),
-        ("Concentration  ", "concentration_score",   "0.25", "How few markets traded"),
-        ("Entry Timing   ", "timing_score",           "0.20", "Closeness to market resolution"),
-        ("Position Size  ", "size_score",             "0.15", "Trade size / market liquidity"),
+        ("Concentration  ", "concentration_score",   "0.35", "How few markets traded"),
+        ("Position Size  ", "size_score",             "0.20", "Total position / market liquidity"),
+        ("Wallet Age     ", "wallet_age_score",       "0.15", "Time from deposit to first trade"),
+        ("Entry Timing   ", "timing_score",           "0.15", "Closeness to market resolution"),
         ("Manipulability ", "manipulability_score",   "0.10", "Market liquidity susceptibility"),
         ("Velocity       ", "velocity_score",         "0.05", "Speed of first trade after deposit"),
     ]
@@ -169,21 +169,43 @@ def cmd_index(args) -> None:
     fetcher = MarketFetcher(db)
     indexer = TradesIndexer(db, market_fetcher=fetcher)
     deposit_indexer = DepositsIndexer(db)
+    scorer = InsiderScorer(db)
 
     start_date = _dt.utcfromtimestamp(config.START_TIMESTAMP).strftime("%Y-%m-%d")
 
-    console.rule(f"[bold cyan]Step 1/3: Indexing OrderFilled events (subgraph, since {start_date})[/]")
-    console.print("  Querying Polymarket Goldsky subgraph — cursor-based pagination, no RPC limits…")
+    console.rule(f"[bold cyan]Step 1/4: Indexing OrderFilled events (subgraph, since {start_date})[/]")
+    console.print("  1a) General market — all trades since start date…")
     indexer.index_historical()
+    console.print(f"  1b) Known insider wallets — all-time trades for {len(config.KNOWN_INSIDER_WALLETS)} wallets…")
+    indexer.index_historical(wallets=config.KNOWN_INSIDER_WALLETS)
     console.print()
 
-    console.rule("[bold cyan]Step 2/3: Enriching trades with market metadata[/]")
+    console.rule("[bold cyan]Step 2/4: Enriching trades with market metadata[/]")
     console.print("  Fetching market data on-demand for each unique token ID in trades…")
     fetcher.enrich_trades_with_markets()
     console.print()
 
-    console.rule("[bold cyan]Step 3/3: Indexing USDC.e deposits[/]")
-    deposit_indexer.index_all_wallets()
+    console.rule("[bold cyan]Step 3/4: Pre-scoring all wallets (without deposit data)[/]")
+    console.print("  Scoring on 4 factors to find suspicious wallets before fetching deposits…")
+    pre_results = scorer.score_all_wallets()
+    pre_flagged = [r["wallet_address"] for r in pre_results if r.get("is_flagged")]
+    console.print(
+        f"  [green]✓[/] {len(pre_results)} wallets scored, "
+        f"[red bold]{len(pre_flagged)}[/] flagged — fetching deposits only for flagged wallets\n"
+    )
+
+    console.rule(f"[bold cyan]Step 4/4: Indexing USDC.e deposits ({len(pre_flagged)} flagged wallets only)[/]")
+    console.print(f"  Skipping {len(pre_results) - len(pre_flagged)} non-suspicious wallets")
+    for i, wallet in enumerate(pre_flagged):
+        deposit_indexer.index_wallet(wallet)
+        if (i + 1) % 50 == 0:
+            console.print(f"  Deposits: {i + 1}/{len(pre_flagged)} done")
+
+    # Re-score flagged wallets now that deposits are available
+    if pre_flagged:
+        console.print("  Re-scoring flagged wallets with deposit data…")
+        for wallet in pre_flagged:
+            scorer.score_wallet(wallet)
     console.print()
 
     console.print("[bold green]✓ Indexing complete![/]")
@@ -232,27 +254,29 @@ def cmd_monitor(args) -> None:
 def cmd_analyze(args) -> None:
     db = Database()
     fetcher = MarketFetcher(db)
+    indexer = TradesIndexer(db, market_fetcher=fetcher)
     deposit_indexer = DepositsIndexer(db)
     scorer = InsiderScorer(db)
 
     wallets = args.wallets
     console.print(f"\n[bold cyan]Analyzing {len(wallets)} wallet(s)...[/]\n")
 
+    # Fetch trades for these specific wallets from subgraph (all time, no window limit)
+    console.print(f"  [dim]→ Fetching trades from subgraph for {len(wallets)} wallet(s)…[/]")
+    indexer.index_historical(wallets=wallets)
+
+    console.print(f"  [dim]→ Enriching market data...[/]")
+    fetcher.enrich_trades_with_markets()
+
     for wallet in wallets:
         console.print(f"  [dim]→ Fetching deposit for {wallet}[/]")
         deposit_indexer.index_wallet(wallet)
-
-        console.print(f"  [dim]→ Enriching market data...[/]")
-        fetcher.enrich_trades_with_markets()
 
         console.print(f"  [dim]→ Computing score...[/]")
         result = scorer.score_wallet(wallet)
 
         if not result:
             console.print(f"  [yellow]No trade data found for {wallet}[/]\n")
-            console.print(
-                "  [dim]Note: Run 'python main.py index' first to index historical trades.[/]\n"
-            )
             continue
 
         _print_wallet_detail(wallet, result)
@@ -298,9 +322,23 @@ def cmd_validate(args) -> None:
 
     db = Database()
     fetcher = MarketFetcher(db)
+    indexer = TradesIndexer(db, market_fetcher=fetcher)
     deposit_indexer = DepositsIndexer(db)
     scorer = InsiderScorer(db)
 
+    # Step 1: Index ONLY these 4 wallets' trades (no time limit, fast)
+    console.rule("[bold cyan]Step 1/3: Fetching trades for 4 known insider wallets[/]")
+    console.print("  Querying Polymarket subgraph with maker_in filter — no time limit…")
+    n = indexer.index_historical(wallets=wallets)
+    console.print(f"  [green]✓[/] {n} trade(s) indexed\n")
+
+    # Step 2: Enrich with market metadata
+    console.rule("[bold cyan]Step 2/3: Enriching market metadata[/]")
+    fetcher.enrich_trades_with_markets()
+    console.print()
+
+    # Step 3: Deposits + score each wallet
+    console.rule("[bold cyan]Step 3/3: Indexing deposits & scoring[/]")
     results = []
     for wallet in wallets:
         label = labels.get(wallet.lower(), "Unknown")
@@ -308,7 +346,6 @@ def cmd_validate(args) -> None:
         console.print(f"  [dim]{wallet}[/]")
 
         deposit_indexer.index_wallet(wallet)
-        fetcher.enrich_trades_with_markets()
         result = scorer.score_wallet(wallet)
 
         if result:
@@ -317,11 +354,7 @@ def cmd_validate(args) -> None:
         else:
             console.print(
                 "  [yellow]No trade data found.[/] "
-                "This wallet may not be in your indexed block range.\n"
-            )
-            console.print(
-                "  [dim]Tip: Set START_TIMESTAMP env var to an earlier date and re-run "
-                "'python main.py index' to cover more historical trades.[/]\n"
+                "This wallet may not be in the subgraph yet.\n"
             )
 
     # Summary

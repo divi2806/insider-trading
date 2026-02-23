@@ -310,17 +310,28 @@ def page_index() -> None:
             idx = TradesIndexer(db, market_fetcher=fe)
             dep = DepositsIndexer(db)
 
-            _task_log("Step 1/3 — Indexing OrderFilled events (subgraph)…")
+            from src.detection.scorer import InsiderScorer
+            sc = InsiderScorer(db)
+
+            _task_log("Step 1/4 — Indexing OrderFilled events (subgraph)…")
             idx.index_historical()
-            _task_log("Step 1/3 ✓")
+            _task_log("Step 1/4 ✓")
 
-            _task_log("Step 2/3 — Enriching trades with market metadata…")
+            _task_log("Step 2/4 — Enriching trades with market metadata…")
             fe.enrich_trades_with_markets()
-            _task_log("Step 2/3 ✓")
+            _task_log("Step 2/4 ✓")
 
-            _task_log("Step 3/3 — Indexing USDC.e deposits…")
-            dep.index_all_wallets()
-            _task_log("Step 3/3 ✓  —  Indexing complete!")
+            _task_log("Step 3/4 — Pre-scoring all wallets (4 factors, no deposit data)…")
+            pre_results = sc.score_all_wallets()
+            pre_flagged = [r["wallet_address"] for r in pre_results if r.get("is_flagged")]
+            _task_log(f"Step 3/4 ✓ — {len(pre_results)} scored, {len(pre_flagged)} flagged")
+
+            _task_log(f"Step 4/4 — Fetching deposits for {len(pre_flagged)} flagged wallets only…")
+            for wallet in pre_flagged:
+                dep.index_wallet(wallet)
+            for wallet in pre_flagged:
+                sc.score_wallet(wallet)
+            _task_log("Step 4/4 ✓  —  Indexing complete!")
 
         _run_task(_historical, "Historical Indexing")
         st.rerun()

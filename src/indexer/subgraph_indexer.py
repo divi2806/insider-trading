@@ -47,40 +47,52 @@ class SubgraphIndexer:
     without re-fetching already-processed records.
     """
 
-    ENDPOINT  = config.SUBGRAPH_ENDPOINT
-    PAGE_SIZE = config.SUBGRAPH_PAGE_SIZE
-    STATE_KEY = "subgraph_last_id"   # checkpoint stored in indexer_state table
+    ENDPOINT         = config.SUBGRAPH_ENDPOINT
+    PAGE_SIZE        = config.SUBGRAPH_PAGE_SIZE
+    STATE_KEY        = "subgraph_last_id"          # general time-window checkpoint
+    WALLETS_STATE_KEY = "subgraph_wallets_last_id" # wallet-specific checkpoint
 
     def __init__(self, db: Database, market_fetcher=None):
         self.db = db
         self.market_fetcher = market_fetcher
+        self._market_cache: dict[str, object] = {}  # token_id → market dict (or None sentinel)
 
     # ─── Public API ────────────────────────────────────────────────────────────
 
-    def index_historical(self) -> int:
+    def index_historical(self, wallets: list[str] = None) -> int:
         """
-        Fetch all OrderFilledEvents since config.START_TIMESTAMP.
+        Fetch OrderFilledEvents from the subgraph.
+
+        If `wallets` is provided, fetches ONLY trades by those addresses (no time limit).
+        Otherwise fetches all trades since config.START_TIMESTAMP.
 
         Pagination: cursor-based (id_gt) — safe for 100M+ records.
         Checkpoint: saved after every page so crashes are recoverable.
         Returns total number of trade rows processed (duplicates silently skipped).
         """
-        last_id   = self.db.get_state(self.STATE_KEY) or ""
-        start_ts  = config.START_TIMESTAMP
+        state_key = self.WALLETS_STATE_KEY if wallets else self.STATE_KEY
+        last_id   = self.db.get_state(state_key) or ""
+        start_ts  = config.START_TIMESTAMP if not wallets else None
         total     = 0
         page_num  = 0
 
-        days_back = (time.time() - start_ts) / 86400
-        logger.info(
-            "Subgraph historical index: start_ts=%d (%.0f days ago), cursor=%s",
-            start_ts,
-            days_back,
-            (last_id[:24] + "...") if last_id else "beginning",
-        )
+        if wallets:
+            logger.info(
+                "Subgraph wallet index: fetching all trades for %d specific wallets",
+                len(wallets),
+            )
+        else:
+            days_back = (time.time() - start_ts) / 86400
+            logger.info(
+                "Subgraph historical index: start_ts=%d (%.0f days ago), cursor=%s",
+                start_ts,
+                days_back,
+                (last_id[:24] + "...") if last_id else "beginning",
+            )
 
         while True:
             try:
-                events = self._fetch_page(last_id, start_ts)
+                events = self._fetch_page(last_id, start_ts, wallets=wallets)
             except Exception as exc:
                 logger.error("Subgraph fetch failed: %s — retrying in 15s...", exc)
                 time.sleep(15)
@@ -101,9 +113,9 @@ class SubgraphIndexer:
                 inserted = self.db.bulk_insert_trades(trades)
                 total += inserted
 
-            # Advance cursor and save checkpoint
+            # Advance cursor and save checkpoint (separate key per query type)
             last_id = events[-1]["id"]
-            self.db.set_state(self.STATE_KEY, last_id)
+            self.db.set_state(state_key, last_id)
             page_num += 1
 
             if page_num % 100 == 0:
@@ -122,19 +134,34 @@ class SubgraphIndexer:
 
     # ─── GraphQL ───────────────────────────────────────────────────────────────
 
-    def _fetch_page(self, last_id: str, start_ts: int) -> list[dict]:
+    def _fetch_page(self, last_id: str, start_ts: Optional[int], wallets: list[str] = None) -> list[dict]:
         """
         Fetch one page of OrderFilledEvents.
 
         Filters:
-          timestamp_gte — keeps us within the configured time window
+          maker_in      — if wallets provided, only fetch those addresses (no time limit)
+          timestamp_gte — if no wallets, keeps us within the configured time window
           id_gt         — cursor for resume; omitted on the first page
         Ordered by id ASC for stable cursor pagination.
         """
-        where_parts = [f"timestamp_gte: {start_ts}"]
-        if last_id:
-            where_parts.append(f'id_gt: "{last_id}"')
-        where = ", ".join(where_parts)
+        if wallets:
+            # Fetch trades where wallet is MAKER or TAKER (covers limit + market orders).
+            # id_gt cursor must live inside each OR branch — cannot be at the top level.
+            wallet_list = ", ".join(f'"{w.lower()}"' for w in wallets)
+            cursor = f'id_gt: "{last_id}", ' if last_id else ""
+            where = (
+                f"or: ["
+                f"  {{ {cursor}maker_in: [{wallet_list}] }}, "
+                f"  {{ {cursor}taker_in: [{wallet_list}] }}"
+                f"]"
+            )
+        else:
+            where_parts = []
+            if start_ts:
+                where_parts.append(f"timestamp_gte: {start_ts}")
+            if last_id:
+                where_parts.append(f'id_gt: "{last_id}"')
+            where = ", ".join(where_parts)
 
         query = f"""
         {{
@@ -206,12 +233,16 @@ class SubgraphIndexer:
         is_buy      = maker_asset_id == "0"   # maker paying USDC = buying tokens
         position_id = taker_asset_id if is_buy else maker_asset_id
 
-        # Market metadata: DB cache first, then Gamma API on miss
+        # Market metadata: in-memory cache → DB → Gamma API
         market = None
         if position_id and position_id != "0":
-            market = self.db.get_market_by_token(position_id)
-            if market is None and self.market_fetcher:
-                market = self.market_fetcher.fetch_market_by_token(position_id)
+            if position_id in self._market_cache:
+                market = self._market_cache[position_id]
+            else:
+                market = self.db.get_market_by_token(position_id)
+                if market is None and self.market_fetcher:
+                    market = self.market_fetcher.fetch_market_by_token(position_id)
+                self._market_cache[position_id] = market  # cache hit or None
 
         return {
             "tx_hash":          tx_hash,

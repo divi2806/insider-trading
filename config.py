@@ -53,10 +53,10 @@ SUBGRAPH_ENDPOINT = os.getenv(
 )
 SUBGRAPH_PAGE_SIZE = int(os.getenv("SUBGRAPH_PAGE_SIZE", "1000"))
 
-# Unix timestamp to start historical indexing from (default: ~6 months ago).
-# Prevents fetching all ~234M+ lifetime trades on first run.
-# Override via env: START_TIMESTAMP=1704067200 (Jan 1 2024)
-START_TIMESTAMP = int(os.getenv("START_TIMESTAMP", str(int(time.time()) - 180 * 24 * 3600)))
+# Unix timestamp to start historical indexing from (default: ~3 weeks ago).
+# 3 weeks is enough to demonstrate the system working without hours of indexing.
+# Override via env: START_TIMESTAMP=1735689600 (Jan 1 2025) for broader coverage.
+START_TIMESTAMP = int(os.getenv("START_TIMESTAMP", str(int(time.time()) - 21 * 24 * 3600)))
 
 # ─── Alchemy WebSocket — for live monitoring ────────────────────────────────────
 # Derived from the HTTP RPC URL by swapping the scheme.
@@ -69,13 +69,20 @@ POLYGON_RPC_WSS = os.getenv(
 SUSPICIOUS_SCORE_THRESHOLD = float(os.getenv("SUSPICIOUS_SCORE_THRESHOLD", "70.0"))
 
 # Factor weights — must sum to 1.0
+# Rationale for distribution:
+#   concentration 0.35 — trading in very few markets is the strongest signal
+#   position_size 0.20 — large total exposure in one market is highly suspicious
+#   timing        0.15 — some insiders position late (close to resolution)
+#   wallet_age    0.15 — new wallet opened specifically for one market
+#   manipulability0.10 — illiquid markets easier for insiders to exploit
+#   velocity      0.05 — fast deposit→trade is a minor corroborating signal
 WEIGHTS = {
-    "wallet_age":    0.25,   # time between first deposit and first trade
-    "concentration": 0.25,   # how few unique markets are traded
-    "entry_timing":  0.20,   # how close to market resolution trades occur
-    "position_size": 0.15,   # trade size relative to market liquidity
-    "manipulability":0.10,   # market liquidity / susceptibility to manipulation
-    "velocity":      0.05,   # time from first deposit to first trade
+    "wallet_age":    0.15,
+    "concentration": 0.35,
+    "entry_timing":  0.15,
+    "position_size": 0.20,
+    "manipulability":0.10,
+    "velocity":      0.05,
 }
 
 # ─── Known Insider Wallets (for validation) ────────────────────────────────────
